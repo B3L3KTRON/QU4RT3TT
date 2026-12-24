@@ -1,0 +1,58 @@
+name: macOS Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner: { description: 'Rechnertyp, falls einer ausgelastet ist', default: macos-15-intel }
+concurrency: { group: "macos-${{ inputs.runner || 'macos-15-intel' }}", cancel-in-progress: true }
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}   # Universal Binary, läuft auf Apple Silicon und Intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.9-${{ hashFiles('CMakeLists.txt') }}
+      - name: Konfigurieren (Universal Binary)
+        run: cmake -B build -G Xcode -DQT_TESTS=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="-"
+      - name: AU, VST3 und App bauen
+        run: cmake --build build --config Release --target QU4RT3TT_All --parallel -- -quiet
+      - name: Tests
+        run: |
+          cmake --build build --config Release --target QuartettTest --parallel -- -quiet
+          "$(find build/QuartettTest_artefacts -name QuartettTest -type f | head -1)"
+      - name: Signieren und AU prüfen
+        run: |
+          A=build/QU4RT3TT_artefacts/Release
+          for f in "$A/AU/QU4RT3TT.component" "$A/VST3/QU4RT3TT.vst3" "$A/Standalone/QU4RT3TT.app"; do codesign --force --deep -s - "$f"; codesign --verify --deep "$f"; done
+          lipo -info "$A/Standalone/QU4RT3TT.app/Contents/MacOS/QU4RT3TT"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          rm -rf ~/Library/Audio/Plug-Ins/Components/QU4RT3TT.component
+          ditto "$A/AU/QU4RT3TT.component" ~/Library/Audio/Plug-Ins/Components/QU4RT3TT.component
+          killall -9 AudioComponentRegistrar || true
+          auval -v aumu Qu4t B3LK
+      - name: App starten und Fenster fotografieren
+        continue-on-error: true
+        run: |
+          mkdir -p shot && open build/QU4RT3TT_artefacts/Release/Standalone/QU4RT3TT.app && sleep 25
+          pgrep -x QU4RT3TT && screencapture -x shot/app.png
+          killall QU4RT3TT || true
+      - uses: actions/upload-artifact@v4
+        with: { name: Bildschirmfoto, path: shot, if-no-files-found: ignore, retention-days: 5 }
+      - name: Paket schnüren
+        run: |
+          A=build/QU4RT3TT_artefacts/Release; mkdir -p dist/QU4RT3TT
+          ditto "$A/Standalone/QU4RT3TT.app" dist/QU4RT3TT/QU4RT3TT.app
+          ditto "$A/AU/QU4RT3TT.component" dist/QU4RT3TT/QU4RT3TT.component
+          ditto "$A/VST3/QU4RT3TT.vst3" dist/QU4RT3TT/QU4RT3TT.vst3
+          ditto -c -k --keepParent dist/QU4RT3TT dist/QU4RT3TT-macOS.zip
+      - name: Release aktualisieren
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release delete app --yes --cleanup-tag || true
+          gh release create app dist/QU4RT3TT-macOS.zip --target "$GITHUB_SHA" --title "QU4RT3TT – aktueller Build" --notes "App, Audio Unit und VST3 als Universal Binary. Installation: siehe README."
